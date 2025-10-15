@@ -1,14 +1,16 @@
 import os
 import logging
 from typing import List, Dict
-from langchain.document_loaders import PyPDFLoader, TextLoader
+from langchain_community.document_loaders import PyPDFLoader, PDFPlumberLoader, UnstructuredPDFLoader,TextLoader, Docx2txtLoader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.embeddings import HuggingFaceEmbeddings
-from langchain.vectorstores import Chroma
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_chroma import Chroma
 from langchain.prompts import PromptTemplate
 from langchain.schema import Document
 import requests
 import json
+import shutil  # 新增导入
+
 
 # 配置日志
 logging.basicConfig(level=logging.INFO)
@@ -33,22 +35,24 @@ class EconomicsQAAssistant:
             背景信息：
             {context}
             用户问题：{question}
-            
+
             请按照以下要求回答：
             1. 基于背景信息提供准确的经济学解释
             2. 如果问题涉及经济概念，请给出清晰的定义
             3. 如果涉及数据分析，请提供逻辑推理过程
             4. 如果背景信息不足，请基于你的经济学知识回答，但要说明这一点
-            
+
             专业回答："""
         )
 
     def _initialize_embeddings(self):
         """初始化嵌入模型"""
         try:
+            model_path = "./all-MiniLM-L6-v2"
             self.embeddings = HuggingFaceEmbeddings(
-                model_name="sentence-transformers/all-MiniLM-L6-v2",
-                model_kwargs={'device': 'cpu'}
+                model_name=model_path,
+                model_kwargs={'device': 'cpu'},
+                encode_kwargs={'normalize_embeddings': False}
             )
             logger.info("嵌入模型初始化成功")
         except Exception as e:
@@ -65,29 +69,74 @@ class EconomicsQAAssistant:
             return documents
 
         # 支持的文件类型
-        supported_extensions = ['.pdf', '.txt', '.md']
+        supported_extensions = ['.pdf', '.txt', '.md','.docx']
 
         for file_name in os.listdir(knowledge_base_path):
             file_path = os.path.join(knowledge_base_path, file_name)
             file_ext = os.path.splitext(file_name)[1].lower()
 
-            try:
-                if file_ext == '.pdf':
-                    loader = PyPDFLoader(file_path)
-                    docs = loader.load()
-                    documents.extend(docs)
-                    logger.info(f"加载PDF文档: {file_name}, 包含 {len(docs)} 页")
+            if file_ext not in supported_extensions:
+                continue
 
+            try:
+                logger.info(f"正在加载文件: {file_name}")
+
+                if file_ext == '.pdf':
+                    # 尝试不同的PDF加载器
+                    try:
+                        # 方法1: 使用PyPDFLoader
+                        loader = PyPDFLoader(file_path)
+                        docs = loader.load()
+                        logger.info(f"PyPDFLoader 加载 {len(docs)} 页")
+                    except Exception as e1:
+                        logger.warning(f"PyPDFLoader 失败: {e1}, 尝试 PDFPlumberLoader")
+                        try:
+                            # 方法2: 使用PDFPlumberLoader
+                            loader = PDFPlumberLoader(file_path)
+                            docs = loader.load()
+                            logger.info(f"PDFPlumberLoader 加载 {len(docs)} 页")
+                        except Exception as e2:
+                            logger.warning(f"PDFPlumberLoader 失败: {e2}, 尝试 UnstructuredPDFLoader")
+                            # 方法3: 使用UnstructuredPDFLoader
+                            loader = UnstructuredPDFLoader(file_path)
+                            docs = loader.load()
+                            logger.info(f"UnstructuredPDFLoader 加载 {len(docs)} 个元素")
+
+                elif file_ext == '.docx':
+                    # 使用Docx2txtLoader加载Word文档
+                    loader = Docx2txtLoader(file_path)
+                    docs = loader.load()
+                    logger.info(f"Docx2txtLoader 加载完成")
                 elif file_ext == '.txt':
                     loader = TextLoader(file_path, encoding='utf-8')
                     docs = loader.load()
+                    logger.info(f"TextLoader 加载完成")
+
+                # 检查文档内容
+                if docs:
+                    total_text_length = sum(len(doc.page_content.strip()) for doc in docs)
+                    logger.info(f"文件 {file_name} 提取到 {total_text_length} 字符")
+
+                    if total_text_length == 0:
+                        logger.warning(f"文件 {file_name} 没有提取到文本内容")
+                        # 跳过空文档
+                        continue
+
+                    # 添加元数据
+                    for doc in docs:
+                        doc.metadata['source'] = file_name
+                        doc.metadata['file_type'] = file_ext
+
                     documents.extend(docs)
-                    logger.info(f"加载文本文档: {file_name}")
+                    logger.info(f"成功添加文件 {file_name}, 当前总文档数: {len(documents)}")
+                else:
+                    logger.warning(f"文件 {file_name} 没有加载到任何内容")
 
             except Exception as e:
                 logger.error(f"加载文档 {file_name} 时出错: {e}")
                 continue
 
+        logger.info(f"总共加载 {len(documents)} 个文档")
         return documents
 
     def create_vector_store(self, documents: List[Document]):
@@ -95,6 +144,11 @@ class EconomicsQAAssistant:
         if not documents:
             logger.warning("没有文档可处理")
             return None
+
+        # 先删除现有的向量数据库（如果存在）
+        if os.path.exists(self.persist_directory):
+            shutil.rmtree(self.persist_directory)
+            logger.info(f"删除旧的向量数据库: {self.persist_directory}")
 
         # 文本分割
         text_splitter = RecursiveCharacterTextSplitter(
@@ -106,16 +160,28 @@ class EconomicsQAAssistant:
         splits = text_splitter.split_documents(documents)
         logger.info(f"文档分割完成，共 {len(splits)} 个片段")
 
-        # 创建向量存储
-        self.vector_store = Chroma.from_documents(
-            documents=splits,
-            embedding=self.embeddings,
-            persist_directory=self.persist_directory
-        )
-        self.vector_store.persist()
-        logger.info(f"向量数据库创建完成，保存至 {self.persist_directory}")
+        # 检查分割后的内容
+        for i, split in enumerate(splits[:3]):  # 只检查前3个
+            logger.info(f"片段 {i + 1}: {split.page_content[:100]}...")
 
-        return self.vector_store
+        # 创建向量存储
+        try:
+            self.vector_store = Chroma.from_documents(
+                documents=splits,
+                embedding=self.embeddings,
+                persist_directory=self.persist_directory
+            )
+            self.vector_store.persist()
+
+            # 验证创建结果
+            collection_count = self.vector_store._collection.count()
+            logger.info(f"向量数据库创建完成，包含 {collection_count} 个向量")
+
+            return self.vector_store
+
+        except Exception as e:
+            logger.error(f"创建向量数据库失败: {e}")
+            return None
 
     def load_vector_store(self):
         """加载现有的向量数据库"""
@@ -124,7 +190,8 @@ class EconomicsQAAssistant:
                 persist_directory=self.persist_directory,
                 embedding_function=self.embeddings
             )
-            logger.info("向量数据库加载成功")
+            collection_count = self.vector_store._collection.count()
+            logger.info(f"向量数据库加载成功，包含 {collection_count} 个向量")
             return self.vector_store
         else:
             logger.warning("向量数据库不存在，请先创建")
@@ -142,33 +209,7 @@ class EconomicsQAAssistant:
             response = requests.post(
                 self.ollama_url,
                 json=payload,
-                timeout=120
-            )
-            response.raise_for_status()
-
-            result = response.json()
-            return result.get("response", "抱歉，我没有得到有效的回复。")
-
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Ollama API请求失败: {e}")
-            return f"请求模型时出错: {e}"
-        except Exception as e:
-            logger.error(f"处理模型响应时出错: {e}")
-            return f"处理响应时出错: {e}"
-
-    def query_ollama(self, prompt: str) -> str:
-        """查询Ollama模型"""
-        try:
-            payload = {
-                "model": self.model_name,
-                "prompt": prompt,
-                "stream": False
-            }
-
-            response = requests.post(
-                self.ollama_url,
-                json=payload,
-                timeout=120
+                timeout=600
             )
             response.raise_for_status()
 
@@ -209,10 +250,6 @@ class EconomicsQAAssistant:
         """回答经济学问题"""
         logger.info(f"处理问题: {question}")
 
-    def ask_economics_question(self, question: str) -> Dict:
-        """回答经济学问题"""
-        logger.info(f"处理问题: {question}")
-
         # 检索相关文档
         relevant_docs = self.retrieve_relevant_documents(question)
         context = self.format_context(relevant_docs)
@@ -236,12 +273,54 @@ class EconomicsQAAssistant:
         }
 
 
+def debug_system():
+    """调试系统状态"""
+    print("=== 系统调试信息 ===")
+
+    # 检查知识库
+    knowledge_base_path = "./knowledge_base"
+    if os.path.exists(knowledge_base_path):
+        files = os.listdir(knowledge_base_path)
+        print(f"知识库文件: {files}")
+
+        # 显示文件详情
+        for file in files:
+            file_path = os.path.join(knowledge_base_path, file)
+            file_size = os.path.getsize(file_path)
+            file_ext = os.path.splitext(file)[1].lower()
+            print(f"  - {file}: {file_size} 字节, 类型: {file_ext}")
+    else:
+        print("❌ 知识库目录不存在")
+
+    # 检查向量数据库
+    vector_store_path = "./vector_store"
+    if os.path.exists(vector_store_path):
+        print("✅ 向量数据库目录存在")
+        # 检查目录内容
+        vector_files = os.listdir(vector_store_path)
+        print(f"向量数据库文件: {vector_files}")
+    else:
+        print("❌ 向量数据库目录不存在")
+
+    print("=" * 50)
+
+
 def initialize_assistant():
     """初始化助手"""
     assistant = EconomicsQAAssistant()
 
-    # 尝试加载现有的向量数据库
-    vector_store = assistant.load_vector_store()
+    # 检查向量数据库是否存在且不为空
+    vector_store = None
+    if os.path.exists(assistant.persist_directory):
+        try:
+            vector_store = assistant.load_vector_store()
+            collection_count = vector_store._collection.count()
+            if collection_count == 0:
+                logger.warning("向量数据库为空，重新构建...")
+                vector_store = None
+        except Exception as e:
+            logger.warning(f"加载向量数据库失败: {e}")
+            vector_store = None
 
     if not vector_store:
         logger.info("开始构建知识库...")
@@ -249,14 +328,20 @@ def initialize_assistant():
         documents = assistant.load_documents()
         if documents:
             assistant.create_vector_store(documents)
+            # 重新加载向量数据库
+            assistant.load_vector_store()
         else:
-            logger.warning("知识库目录中没有找到文档，将仅使用模型的基础知识")
+            logger.warning("知识库目录中没有找到可用的文档")
 
     return assistant
 
 
 def main():
     """主函数 - 命令行交互界面"""
+
+    # 在程序开始时运行调试
+    debug_system()
+
     print("=" * 60)
     print("       经济领域智能问答助手")
     print("       基于 DeepSeek-R1 1.5B")
