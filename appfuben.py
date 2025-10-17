@@ -10,6 +10,7 @@ from langchain.schema import Document
 import requests
 import json
 import shutil  # 新增导入
+from langchain.memory import ConversationBufferWindowMemory
 
 
 # 配置日志
@@ -18,29 +19,40 @@ logger = logging.getLogger(__name__)
 
 
 class EconomicsQAAssistant:
-    def __init__(self, model_name: str = "deepseek-r1:1.5b", persist_directory: str = "./vector_store"):
+    def __init__(self, model_name: str = "deepseek-r1:1.5b", persist_directory: str = "./vector_store",memory_window: int = 5):
         self.model_name = model_name
         self.persist_directory = persist_directory
         self.vector_store = None
         self.embeddings = None
         self.ollama_url = "http://localhost:11434/api/generate"
+        self.memory_window = memory_window
 
         # 初始化嵌入模型
         self._initialize_embeddings()
+        # 初始化记忆模块
+        self.memory = ConversationBufferWindowMemory(
+            k=memory_window,  # 保留最近5轮对话
+            return_messages=True,
+            memory_key="chat_history",
+            output_key="answer"
+        )
 
         # 经济领域特定的prompt模板
         self.qa_prompt = PromptTemplate(
             input_variables=["context", "question"],
             template="""你是一个专业的经济学助手，专门回答经济学相关的问题。请根据提供的背景信息，用专业但易懂的语言回答用户的经济学问题。
             背景信息：
-            {context}
+            {这是一个基于图书馆的智能问答助手}
+            
+            对话历史：
+            {history}
+            
             用户问题：{question}
-
-            请按照以下要求回答：
-            1. 基于背景信息提供准确的经济学解释
-            2. 如果问题涉及经济概念，请给出清晰的定义
-            3. 如果涉及数据分析，请提供逻辑推理过程
-            4. 如果背景信息不足，请基于你的经济学知识回答，但要说明这一点
+            1. 基于背景信息和对话历史提供准确的经济学解释
+            2. 如果当前问题与对话历史相关，请保持回答的连贯性
+            3. 如果问题涉及经济概念，请给出清晰的定义
+            4. 如果涉及数据分析，请提供逻辑推理过程
+            5. 如果背景信息不足，请基于你的经济学知识回答，但要说明这一点
 
             专业回答："""
         )
@@ -54,7 +66,6 @@ class EconomicsQAAssistant:
                 model_kwargs={'device': 'cpu'},
                 encode_kwargs={'normalize_embeddings': False}
             )
-            logger.info("嵌入模型初始化成功")
         except Exception as e:
             logger.error(f"嵌入模型初始化失败: {e}")
             raise
@@ -89,14 +100,12 @@ class EconomicsQAAssistant:
                         docs = loader.load()
                         logger.info(f"PyPDFLoader 加载 {len(docs)} 页")
                     except Exception as e1:
-                        logger.warning(f"PyPDFLoader 失败: {e1}, 尝试 PDFPlumberLoader")
                         try:
                             # 方法2: 使用PDFPlumberLoader
                             loader = PDFPlumberLoader(file_path)
                             docs = loader.load()
                             logger.info(f"PDFPlumberLoader 加载 {len(docs)} 页")
                         except Exception as e2:
-                            logger.warning(f"PDFPlumberLoader 失败: {e2}, 尝试 UnstructuredPDFLoader")
                             # 方法3: 使用UnstructuredPDFLoader
                             loader = UnstructuredPDFLoader(file_path)
                             docs = loader.load()
@@ -246,7 +255,26 @@ class EconomicsQAAssistant:
 
         return "\n".join(context_parts) if context_parts else "暂无相关背景信息"
 
-    def ask_economics_question(self, question: str) -> Dict:
+    def format_chat_history(self) -> str:
+        """格式化对话历史"""
+        try:
+            chat_history = self.memory.load_memory_variables({}).get("chat_history", [])
+            if not chat_history:
+                return "暂无对话历史"
+
+            formatted_history = []
+            for i, message in enumerate(chat_history):
+                role = "用户" if message.type == "human" else "助手"
+                content = message.content
+                formatted_history.append(f"{role}: {content}")
+
+            return "\n".join(formatted_history[-self.memory_window * 2:])  # 保留最近N轮
+
+        except Exception as e:
+            logger.error(f"格式化对话历史失败: {e}")
+            return "对话历史格式化错误"
+
+    def ask_economics_question(self, question: str, use_memory: bool = True) -> Dict:
         """回答经济学问题"""
         logger.info(f"处理问题: {question}")
 
@@ -255,55 +283,66 @@ class EconomicsQAAssistant:
         context = self.format_context(relevant_docs)
 
         # 构建prompt
-        formatted_prompt = self.qa_prompt.format(
-            context=context,
-            question=question
-        )
+        if use_memory:
+            chat_history = self.format_chat_history()
+            formatted_prompt = self.qa_prompt_with_memory.format(
+                context=context,
+                chat_history=chat_history,
+                question=question
+            )
+        else:
+            formatted_prompt = self.qa_prompt.format(
+                context=context,
+                question=question
+            )
 
         # 调用模型
         logger.info("调用Ollama模型生成回答...")
         answer = self.query_ollama(formatted_prompt)
+
+        if use_memory:
+            try:
+                self.memory.save_context({"question": question}, {"answer": answer})
+            except Exception as e:
+                logger.error(f"保存对话记忆失败: {e}")
 
         # 返回结果
         return {
             "question": question,
             "answer": answer,
             "context_sources": [doc.metadata for doc in relevant_docs],
-            "context_count": len(relevant_docs)
+            "context_count": len(relevant_docs),
+            "used_memory": use_memory,
+            "memory_turns": len(self.memory.chat_history.messages) // 2 if use_memory else 0
         }
 
+    def clear_memory(self):
+        """清空对话记忆"""
+        try:
+            # 重新初始化记忆模块
+            self.memory = ConversationBufferWindowMemory(
+                k=self.memory_window,
+                return_messages=True,
+                memory_key="chat_history",
+                output_key="answer"
+            )
+            logger.info("对话记忆已清空")
+        except Exception as e:
+            logger.error(f"清空记忆失败: {e}")
 
-def debug_system():
-    """调试系统状态"""
-    print("=== 系统调试信息 ===")
-
-    # 检查知识库
-    knowledge_base_path = "./knowledge_base"
-    if os.path.exists(knowledge_base_path):
-        files = os.listdir(knowledge_base_path)
-        print(f"知识库文件: {files}")
-
-        # 显示文件详情
-        for file in files:
-            file_path = os.path.join(knowledge_base_path, file)
-            file_size = os.path.getsize(file_path)
-            file_ext = os.path.splitext(file)[1].lower()
-            print(f"  - {file}: {file_size} 字节, 类型: {file_ext}")
-    else:
-        print("❌ 知识库目录不存在")
-
-    # 检查向量数据库
-    vector_store_path = "./vector_store"
-    if os.path.exists(vector_store_path):
-        print("✅ 向量数据库目录存在")
-        # 检查目录内容
-        vector_files = os.listdir(vector_store_path)
-        print(f"向量数据库文件: {vector_files}")
-    else:
-        print("❌ 向量数据库目录不存在")
-
-    print("=" * 50)
-
+    def get_memory_stats(self) -> Dict:
+        """获取记忆统计信息"""
+        try:
+            chat_history = self.memory.load_memory_variables({}).get("chat_history", [])
+            return {
+                "total_turns": len(chat_history) // 2,
+                "max_turns": self.memory_window,
+                "human_messages": len([m for m in chat_history if m.type == "human"]),
+                "ai_messages": len([m for m in chat_history if m.type == "ai"])
+            }
+        except Exception as e:
+            logger.error(f"获取记忆统计失败: {e}")
+            return {"total_turns": 0, "max_turns": self.memory_window}
 
 def initialize_assistant():
     """初始化助手"""
@@ -338,10 +377,6 @@ def initialize_assistant():
 
 def main():
     """主函数 - 命令行交互界面"""
-
-    # 在程序开始时运行调试
-    debug_system()
-
     print("=" * 60)
     print("       经济领域智能问答助手")
     print("       基于 DeepSeek-R1 1.5B")
@@ -350,8 +385,12 @@ def main():
     try:
         assistant = initialize_assistant()
         print("✅ 助手初始化完成！")
+        print(f"🗣️  记忆窗口: {assistant.memory_window} 轮对话")
+        print("\n命令说明:")
+        print("  - 输入 'clear' 或 '清空' 来清除对话记忆")
+        print("  - 输入 'memory' 或 '记忆' 查看当前记忆状态")
+        print("  - 输入 'quit' 或 '退出' 结束对话")
         print("\n您可以开始提问经济学相关的问题了...")
-        print("输入 'quit' 或 '退出' 结束对话\n")
 
         while True:
             question = input("🙋 您的问题: ").strip()
@@ -359,6 +398,17 @@ def main():
             if question.lower() in ['quit', '退出', 'exit']:
                 print("再见！")
                 break
+            elif question.lower() in ['clear', '清空']:
+                assistant.clear_memory()
+                print("✅ 对话记忆已清空")
+                continue
+            elif question.lower() in ['memory', '记忆']:
+                stats = assistant.get_memory_stats()
+                print(f"📊 记忆统计: {stats['total_turns']}/{stats['max_turns']} 轮对话")
+                history = assistant.format_chat_history()
+                print("📝 对话历史:")
+                print(history if history != "暂无对话历史" else "  暂无历史记录")
+                continue
 
             if not question:
                 continue
@@ -369,6 +419,8 @@ def main():
             print(f"\n🤖 助手回答:")
             print(f"{result['answer']}")
             print(f"\n📚 参考了 {result['context_count']} 个相关知识片段")
+            if result['used_memory']:
+                print(f"💭 使用了 {result['memory_turns']} 轮对话记忆")
             print("-" * 50)
 
     except Exception as e:
